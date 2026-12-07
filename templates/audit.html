@@ -1,0 +1,22 @@
+{% extends "base.html" %}
+{% block content %}
+<h2>Audit log</h2>
+<p>Append-only: rows cannot be edited or deleted. Actor <b>db</b> = recorded by the database itself
+   (kiosk, admin page or a direct edit in DB Browser); <b>kiosk</b> / <b>admin</b> = recorded by the app.</p>
+<form class="bar" method="get">
+  <input name="q" value="{{ q }}" placeholder="Search details / student number" size="34">
+  <select name="event">
+    <option value="">All events</option>
+    {% for e in events %}<option {{ 'selected' if e==event }}>{{ e }}</option>{% endfor %}
+  </select>
+  <button type="submit">Filter</button> <a class="btn" href="{{ url_for('audit_log') }}">Clear</a>
+</form>
+<table>
+  <tr><th>#</th><th>When</th><th>Actor</th><th>Event</th><th>Entity</th><th>Details</th></tr>
+  {% for r in rows %}
+  <tr><td>{{ r.id }}</td><td>{{ r.at }}</td><td>{{ r.actor }}</td><td>{{ r.event }}</td>
+      <td>{{ r.entity or '' }} {{ r.entity_id or '' }}</td><td>{{ r.details or '' }}</td></tr>
+  {% else %}<tr><td colspan="6">No events.</td></tr>{% endfor %}
+</table>
+<p>Showing the newest 300 events.</p>
+{% endblock %}

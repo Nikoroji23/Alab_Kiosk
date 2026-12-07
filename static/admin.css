@@ -1,0 +1,214 @@
+/* ALAB Locker admin panel - same look as the kiosk (maroon / gold / red, Anton + Roboto).
+   Linked from templates/base.html - no CSS lives in the HTML files. */
+
+@font-face {
+  font-family: "Anton";
+  src: url("fonts/Anton-Regular.ttf") format("truetype");
+  font-display: swap;
+}
+@font-face {
+  font-family: "Roboto";
+  src: url("fonts/Roboto-var.ttf") format("truetype");
+  font-weight: 100 900;
+  font-display: swap;
+}
+
+:root {
+  --maroon: #5e0b1c;
+  --dark: #700202;
+  --red: #e1030f;
+  --gold: #f1aa22;
+  --gold-dark: #d99410;
+  --cream: #fbeed0;
+  --page: #fffaf0;
+  --surface: #ffffff;
+  --line: #ecd9ad;
+  --border: #b9a98a;
+  --green: #33ab33;
+  --row-out: #fecaca;   /* item not yet returned */
+  --row-in: #bbf7d0;    /* item returned */
+}
+
+/* ---------- Base ---------- */
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  font-family: "Roboto", "Segoe UI", Arial, sans-serif;
+  background: var(--page);
+  color: var(--maroon);
+}
+
+main {
+  padding: 24px;
+  max-width: 1300px;
+  margin: auto;
+}
+
+h2 {
+  font-family: "Anton", Impact, sans-serif;
+  font-style: italic;
+  font-weight: 400;
+  font-size: 32px;
+  letter-spacing: .5px;
+  margin: 6px 0 18px;
+}
+
+/* ---------- Navigation ---------- */
+nav {
+  background: var(--maroon);
+  border-bottom: 5px solid var(--red);
+  padding: 8px 24px;
+  display: flex;
+  gap: 22px;
+  align-items: center;
+}
+
+nav .brand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-right: 14px;
+  color: #fff;
+}
+nav .brand img { height: 44px; width: 44px; }
+nav .brand span {
+  font-family: "Anton", Impact, sans-serif;
+  font-style: italic;
+  font-size: 26px;
+  letter-spacing: .5px;
+}
+nav .brand small {
+  font-family: "Roboto", sans-serif;
+  font-style: normal;
+  font-size: 12px;
+  letter-spacing: 1.5px;
+  color: var(--gold);
+  margin-left: 6px;
+}
+
+nav a { color: var(--cream); text-decoration: none; font-weight: 500; }
+nav a:hover { color: var(--gold); }
+nav .sp { flex: 1; }
+
+/* ---------- Tables ---------- */
+table {
+  border-collapse: collapse;
+  width: 100%;
+  background: var(--surface);
+  border-radius: 12px;
+  overflow: hidden;
+  box-shadow: 0 2px 8px rgba(94, 11, 28, .12);
+}
+
+th, td {
+  padding: 9px 12px;
+  text-align: left;
+  border-bottom: 1px solid var(--line);
+  font-size: 14px;
+}
+
+th {
+  background: var(--maroon);
+  color: var(--cream);
+  font-weight: 500;
+  letter-spacing: .4px;
+}
+
+tr.out td { background: var(--row-out); }
+tr.in td  { background: var(--row-in); }
+
+td.actions {
+  display: flex;
+  gap: 6px;
+}
+
+img.th {
+  height: 42px;
+  border-radius: 4px;
+  vertical-align: middle;
+}
+
+a.sn {
+  color: var(--maroon);
+  font-weight: 700;
+}
+
+/* ---------- Form controls and buttons ---------- */
+input, select, button {
+  padding: 9px 11px;
+  font-size: 14px;
+  font-family: inherit;
+  color: var(--maroon);
+  border: 2px solid var(--maroon);
+  border-radius: 10px;
+  background: #fff;
+}
+input:focus, select:focus { outline: 3px solid var(--gold); border-color: var(--red); }
+
+button, .btn {
+  background: var(--gold);
+  color: var(--maroon);
+  border: 0;
+  cursor: pointer;
+  text-decoration: none;
+  padding: 9px 16px;
+  border-radius: 10px;
+  font-size: 14px;
+  font-weight: 700;
+  display: inline-block;
+}
+button:hover, .btn:hover { background: var(--gold-dark); }
+
+.btn.red,   button.red   { background: var(--red);   color: #fff; }
+.btn.green, button.green { background: var(--green); color: #fff; }
+
+/* ---------- Toolbars, badges, messages ---------- */
+.bar {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 16px;
+  align-items: center;
+}
+
+.pill {
+  padding: 4px 12px;
+  border-radius: 999px;
+  font-weight: 700;
+  font-size: 13px;
+}
+.pill.r { background: var(--row-out); }
+.pill.g { background: var(--row-in); }
+
+.flash {
+  padding: 10px 14px;
+  border-radius: 10px;
+  margin-bottom: 14px;
+  font-weight: 500;
+}
+.flash.ok    { background: var(--row-in); }
+.flash.error { background: var(--row-out); }
+
+/* ---------- Cards (login, edit student) ---------- */
+.card {
+  background: var(--cream);
+  padding: 26px;
+  border-radius: 28px;
+  max-width: 520px;
+}
+.card.centered { margin: 70px auto; }
+.card h2 { margin-top: 0; }
+
+.login-logo {
+  display: block;
+  height: 96px;
+  margin: 0 auto 8px;
+}
+
+.card label {
+  display: block;
+  margin: 10px 0 4px;
+  font-weight: 700;
+}
+.card input, .card select { width: 100%; }

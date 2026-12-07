@@ -1,15 +1,19 @@
 {% extends "base.html" %}
 {% block content %}
 <h2>Compartments</h2>
-<p>Status is updated automatically by the kiosk. Use the buttons only to fix a wrong status.</p>
+<p>Status is <b>automatic</b>: the database sets it from the transactions, so it can never disagree with the logs.
+   To free a compartment, use <i>Force return</i> on the active borrow.</p>
 <table>
-  <tr><th>ID</th><th>Item</th><th>Compartment</th><th>Status</th><th>Manual fix</th></tr>
+  <tr><th>ID</th><th>Item</th><th>Compartment</th><th>Status</th><th>Borrowed by</th><th>Since</th><th></th></tr>
   {% for c in rows %}
   <tr class="{{ 'out' if c.status=='borrowed' else 'in' }}">
     <td>{{ c.id }}</td><td>{{ c.item_name }}</td><td>{{ c.compartment_no }}</td><td>{{ c.status }}</td>
-    <td><form method="post" action="{{ url_for('compartment_status', cid=c.id) }}" style="display:flex;gap:6px">
-      <button name="status" value="available" class="green">Set available</button>
-      <button name="status" value="borrowed" class="red">Set borrowed</button></form></td>
+    <td>{% if c.student_number %}<a class="sn" href="{{ url_for('logs', q=c.student_number) }}">{{ c.student_number }}</a>
+        {{ c.student_name or '' }}{% else %}-{% endif %}</td>
+    <td>{{ c.borrowed_at or '-' }}</td>
+    <td>{% if c.txn_id %}
+      <form method="post" action="{{ url_for('force_return', tid=c.txn_id) }}" onsubmit="return confirm('Mark as returned manually?')">
+        <button class="red" type="submit">Force return</button></form>{% endif %}</td>
   </tr>
   {% endfor %}
 </table>

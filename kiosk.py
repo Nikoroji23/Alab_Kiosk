@@ -1,50 +1,80 @@
-"""Sports Equipment Locker - touchscreen kiosk (Tkinter).
+"""ALAB Sports Equipment Self-Service - touchscreen kiosk (Tkinter).
 Run:  python kiosk.py        Exit:  Ctrl+Q
+
+Screens follow the ALAB design: Home -> Student Information -> (Complete Profile) -> Choose Equipment
+-> Confirm -> Photo Verification -> OTP(s) -> Game-ready.   Return: Return Your Equipment -> Return Status.
+All drawing lives in ui.py; the artwork and fonts are in assets/.
 """
 import os
+import sqlite3
 import sys
 import time
 import tkinter as tk
 from datetime import datetime
 
-import cv2
-from PIL import Image, ImageTk
+os.environ.setdefault("OPENCV_LOG_LEVEL", "ERROR")   # hide harmless V4L2 "index 1..4 not found" warnings
+import cv2  # noqa: E402
+from PIL import Image, ImageDraw, ImageTk  # noqa: E402
 
-import camera
-import config
-import database as db
-import hardware
+import camera  # noqa: E402
+import biometric  # noqa: E402
+import config  # noqa: E402
+import database as db  # noqa: E402
+import hardware  # noqa: E402
+import ui  # noqa: E402
+from ui import GREEN, MAROON, RED, WHITE  # noqa: E402
 
-BG, CARD, BTN = "#0f172a", "#1e293b", "#334155"
-ACCENT, GREEN, RED = "#38bdf8", "#22c55e", "#ef4444"
-TEXT, MUTED, DARK = "#f8fafc", "#94a3b8", "#0f172a"
-
-SCALE = 1.0
-
-
-def S(n):
-    return max(1, int(n * SCALE))
-
-
-def F(size, weight="normal"):
-    return ("Segoe UI", S(size), weight)
-
-
-def make_button(parent, text, command, bg=BTN, fg=TEXT, size=20, padx=18, pady=10, state="normal"):
-    return tk.Button(parent, text=text, command=command, bg=bg, fg=fg,
-                     activebackground=ACCENT, activeforeground=DARK, disabledforeground=MUTED,
-                     font=F(size, "bold"), relief="flat", bd=0, cursor="hand2",
-                     padx=S(padx), pady=S(pady), state=state)
+PH_GRAY = (200, 184, 184)       # unfilled OTP digit
+PRIVACY_TITLE = getattr(config, "PRIVACY_TITLE", "Privacy notice")
+PRIVACY_TEXT = getattr(config, "PRIVACY_TEXT", "Your photo is intended for this borrowing transaction and may be viewed by "
+                       "authorized PE staff. Please read the department's photo retention policy.")
+CONSENT_TEXT = getattr(config, "CONSENT_TEXT", "I consent to having my photo captured and stored with this equipment transaction.")
 
 
 # ======================================================================
-# Reusable widgets
+# Face detection helpers
+# ======================================================================
+_cascade = None
+
+
+def face_detection_error():
+    """Loads the face detector once. Returns None if it works, otherwise a readable error."""
+    global _cascade
+    if _cascade is not None:
+        return None
+    if not hasattr(cv2, "CascadeClassifier"):
+        return ("This OpenCV version has no face detector (OpenCV 5.x removed it). Install 4.x:  "
+                "pip uninstall -y opencv-python opencv-python-headless opencv-contrib-python  then  "
+                "pip install \"opencv-python<5\"")
+    path = os.path.join(getattr(getattr(cv2, "data", None), "haarcascades", ""), "haarcascade_frontalface_default.xml")
+    cascade = cv2.CascadeClassifier(path)
+    if cascade.empty():
+        return f"Face detector file could not be loaded: {path}"
+    _cascade = cascade
+    return None
+
+
+def detect_faces(frame):
+    gray = cv2.equalizeHist(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY))
+    return list(_cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5, minSize=(80, 80)))
+
+
+def items_text(cart):
+    return ", ".join(f"{q} x {n}" for n, q in cart.items())
+
+
+# ======================================================================
+# Screens
 # ======================================================================
 class Screen(tk.Frame):
+    bg = "main"
+
     def __init__(self, parent, app):
-        super().__init__(parent, bg=BG)
+        super().__init__(parent, bg="white")
         self.app = app
         self._jobs = []
+        self.stage = ui.Stage(self, app.W, app.H, self.bg)
+        self.pack(fill="both", expand=True)
 
     def later(self, ms, fn):
         jid = self.after(ms, fn)
@@ -59,310 +89,518 @@ class Screen(tk.Frame):
                 pass
         self._jobs = []
 
-    def header(self, title, sub=None):
-        tk.Label(self, text=title, font=F(32, "bold"), bg=BG, fg=TEXT).pack(pady=(S(24), 0))
-        if sub:
-            tk.Label(self, text=sub, font=F(16), bg=BG, fg=MUTED, wraplength=S(1000)).pack(pady=(S(4), S(10)))
+
+class HomeScreen(Screen):
+    bg = "home"
+
+    def __init__(self, parent, app):
+        super().__init__(parent, app)
+        st = self.stage
+        st.home_logo()
+        ui.home_button(st, 182.4, 328.8, ["BORROW", "EQUIPMENT"], "borrow", app.start_borrow, 33.6, 171.6)
+        ui.home_button(st, 725.5, 328.8, ["RETURN", "EQUIPMENT"], "return", app.start_return, 62.5, 211.5)
 
 
-class NumPad(tk.Frame):
-    def __init__(self, parent, max_len):
-        super().__init__(parent, bg=BG)
-        self.max_len = max_len
-        self.value = ""
-        self.display = tk.Label(self, font=("Consolas", S(34), "bold"), bg=CARD, fg=ACCENT,
-                                padx=S(20), pady=S(8))
-        self.display.pack(pady=(0, S(12)))
-        grid = tk.Frame(self, bg=BG)
-        grid.pack()
-        keys = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "CLR", "0", "⌫"]
-        for i, k in enumerate(keys):
-            r, c = divmod(i, 3)
-            b = make_button(grid, k, lambda key=k: self.press(key), size=24, padx=26, pady=10,
-                            bg=BTN if k.isdigit() else "#475569")
-            b.grid(row=r, column=c, padx=S(5), pady=S(5), sticky="nsew")
-            grid.columnconfigure(c, weight=1, uniform="np")
-        self.refresh()
+# ---------------------------------------------------------------- borrow
+class StudentInfoScreen(Screen):
+    def __init__(self, parent, app, prefill=None):
+        super().__init__(parent, app)
+        st = self.stage
+        st.card(95, 149, 1346, 808)
+        st.header()
+        st.title("STUDENT INFORMATION", 240, "person")
+        prefill = prefill or {}
+        self.sn, self.name = prefill.get("sn", ""), prefill.get("name", "")
+        self.step, self.mode = 1, "name"
 
-    def press(self, key):
-        if key == "CLR":
-            self.value = ""
-        elif key == "⌫":
-            self.value = self.value[:-1]
-        elif len(self.value) < self.max_len:
-            self.value += key
-        self.refresh()
+        self.progress = ui.Label(st, 720, 282, "", size=18, weight=700, h="center")
+        self.instruction = ui.Label(st, 720, 310, "", size=17, weight=500, h="center")
+        self.name_title = ui.Label(st, 145, 339, "FULL NAME (AS ON YOUR STUDENT ID):", size=15, weight=700,
+                                   tags=("name-step",))
+        self.sn_title = ui.Label(st, 145, 339, "STUDENT NUMBER:", size=15, weight=700,
+                                 tags=("number-step",))
+        self.name_f = ui.Field(st, 145, 356, 1295, 412, "Tap here to type your full name",
+                               lambda: self.focus("name"), tags=("name-step",))
+        self.sn_f = ui.Field(st, 145, 356, 1295, 412, f"Enter your {config.STUDENT_NUMBER_LENGTH}-digit number",
+                             lambda: self.focus("sn"), tags=("number-step",))
+        st.rect(145, 418, 1295, 440, r=9, fill=WHITE)
+        self.msg = ui.Label(st, 720, 429, "", size=16, weight=600, h="center", max_w=1100)
+        self.kb = ui.qwerty(st, 145, 445, 1295, 735, self.key, self.back, self.clear, tags=("name-step",))
+        self.np = ui.numpad_accessible(st, 290, 445, 1150, 735, self.key, self.back, self.clear,
+                                       tags=("number-step",))
+        self.back_btn = ui.Button(st, 145, 742, 360, 800, "BACK", "red", self.go_back, size=20)
+        self.next_btn = ui.Button(st, 1080, 742, 1295, 800, "CONTINUE", "gold", self.next, size=19)
+        self.name_f.set(self.name)
+        self.sn_f.set(self.sn)
+        self.show_step()
 
-    def refresh(self):
-        slots = list(self.value) + ["_"] * (self.max_len - len(self.value))
-        self.display.config(text=" ".join(slots))
+    def show_step(self):
+        name_step = self.step == 1
+        self.mode = "name" if name_step else "sn"
+        self.stage.set_state("name-step", name_step)
+        self.stage.set_state("number-step", not name_step)
+        self.progress.set("STEP 1 OF 2  |  YOUR NAME" if name_step else "STEP 2 OF 2  |  STUDENT NUMBER")
+        self.instruction.set("Enter your full name as it appears on your school ID." if name_step
+                             else "Enter the number printed on your school ID.")
+        self.back_btn.set_text("CANCEL" if name_step else "BACK")
+        self.next_btn.set_text("CONTINUE" if name_step else "VERIFY & CONTINUE")
+        self.msg.set("")
+        self.name_f.focus(name_step)
+        self.sn_f.focus(not name_step)
 
+    def focus(self, mode):
+        self.step = 1 if mode == "name" else 2
+        self.show_step()
+        self.mode = mode
+        self.sn_f.focus(mode == "sn")
+        self.name_f.focus(mode == "name")
 
-class OnScreenKeyboard(tk.Frame):
-    ROWS = ["QWERTYUIOP", "ASDFGHJKLÑ", "ZXCVBNM.,-'"]
+    def _changed(self):
+        self.sn_f.set(self.sn)
+        self.msg.set("")
 
-    def __init__(self, parent, var, max_len=60):
-        super().__init__(parent, bg=BG)
-        self.var, self.max_len = var, max_len
-        for r, row in enumerate(self.ROWS):
-            for c, ch in enumerate(row):
-                make_button(self, ch, lambda k=ch: self.press(k), size=16, padx=4, pady=5
-                            ).grid(row=r, column=c, sticky="nsew", padx=S(3), pady=S(3))
-        for c in range(10):
-            self.columnconfigure(c, weight=1, uniform="k")
-        make_button(self, "SPACE", lambda: self.press(" "), size=14, padx=4, pady=5
-                    ).grid(row=3, column=0, columnspan=6, sticky="nsew", padx=S(3), pady=S(3))
-        make_button(self, "⌫", self.back, size=14, padx=4, pady=5, bg="#475569"
-                    ).grid(row=3, column=6, columnspan=2, sticky="nsew", padx=S(3), pady=S(3))
-        make_button(self, "CLEAR", lambda: self.var.set(""), size=14, padx=4, pady=5, bg="#475569"
-                    ).grid(row=3, column=8, columnspan=2, sticky="nsew", padx=S(3), pady=S(3))
-
-    def press(self, ch):
-        if len(self.var.get()) < self.max_len:
-            self.var.set(self.var.get() + ch)
+    def key(self, k):
+        if self.mode == "sn":
+            if k.isdigit() and len(self.sn) < config.STUDENT_NUMBER_LENGTH:
+                self.sn += k
+                self._changed()
+        elif len(self.name) < 60:
+            self.name += k
+            self.name_f.set(self.name)
+            self.msg.set("")
 
     def back(self):
-        self.var.set(self.var.get()[:-1])
-
-
-class ChoiceGroup(tk.Frame):
-    def __init__(self, parent, options, columns=3, initial=""):
-        super().__init__(parent, bg=BG)
-        self.value = ""
-        self.buttons = {}
-        for i, opt in enumerate(options):
-            b = make_button(self, opt, lambda o=opt: self.select(o), size=13, padx=6, pady=6)
-            b.grid(row=i // columns, column=i % columns, sticky="nsew", padx=S(3), pady=S(3))
-            self.buttons[opt] = b
-        for c in range(columns):
-            self.columnconfigure(c, weight=1, uniform="c")
-        if initial in options:
-            self.select(initial)
-
-    def select(self, opt):
-        self.value = opt
-        for o, b in self.buttons.items():
-            b.config(bg=ACCENT if o == opt else BTN, fg=DARK if o == opt else TEXT)
-
-
-# ======================================================================
-# Screens
-# ======================================================================
-class HomeScreen(Screen):
-    def __init__(self, parent, app):
-        super().__init__(parent, app)
-        tk.Label(self, text="SPORTS EQUIPMENT LOCKER", font=F(40, "bold"), bg=BG, fg=TEXT).pack(pady=(S(60), S(6)))
-        tk.Label(self, text="Touch an option to begin", font=F(20), bg=BG, fg=MUTED).pack()
-        row = tk.Frame(self, bg=BG)
-        row.pack(expand=True, fill="both", padx=S(60), pady=S(40))
-        row.columnconfigure((0, 1), weight=1, uniform="h")
-        row.rowconfigure(0, weight=1)
-        make_button(row, "BORROW", app.start_borrow, bg=GREEN, fg="#052e16", size=44
-                    ).grid(row=0, column=0, sticky="nsew", padx=S(20))
-        make_button(row, "RETURN", app.start_return, bg=ACCENT, fg=DARK, size=44
-                    ).grid(row=0, column=1, sticky="nsew", padx=S(20))
-
-
-class StudentNumberScreen(Screen):
-    def __init__(self, parent, app):
-        super().__init__(parent, app)
-        self.header("Borrow", "Enter your student number")
-        self.pad = NumPad(self, config.STUDENT_NUMBER_LENGTH)
-        self.pad.pack(pady=S(6))
-        self.msg = tk.Label(self, text="", font=F(16, "bold"), bg=BG, fg=RED)
-        self.msg.pack(pady=S(6))
-        row = tk.Frame(self, bg=BG)
-        row.pack(pady=S(8))
-        make_button(row, "BACK", app.go_home, size=20, padx=40).pack(side="left", padx=S(10))
-        make_button(row, "ENTER", self.submit, bg=GREEN, fg="#052e16", size=20, padx=60).pack(side="left", padx=S(10))
-
-    def submit(self):
-        sn = self.pad.value
-        if len(sn) != config.STUDENT_NUMBER_LENGTH:
-            self.msg.config(text=f"Please enter all {config.STUDENT_NUMBER_LENGTH} digits.")
-            return
-        student = db.get_student(sn)
-        self.app.session["student_number"] = sn
-        if db.student_is_complete(student):
-            self.app.session["student"] = student
-            self.app.show(SelectItemsScreen)
+        if self.mode == "sn":
+            self.sn = self.sn[:-1]
+            self._changed()
         else:
-            self.app.show(RegisterScreen, student_number=sn, existing=student)
+            self.name = self.name[:-1]
+            self.name_f.set(self.name)
+            self.msg.set("")
+
+    def clear(self):
+        if self.mode == "sn":
+            self.sn = ""
+            self._changed()
+        else:
+            self.name = ""
+            self.name_f.set(self.name)
+            self.msg.set("")
+
+    def go_back(self):
+        if self.step == 2:
+            self.step = 1
+            self.show_step()
+        else:
+            self.app.go_home()
+
+    def next(self):
+        if self.step == 1:
+            name = " ".join(self.name.split()).title()
+            if len(name.split()) < 2:
+                self.msg.set("Enter your first and last name to continue.", RED)
+                return
+            self.name = name
+            self.name_f.set(name)
+            self.step = 2
+            self.show_step()
+            return
+
+        n = config.STUDENT_NUMBER_LENGTH
+        if len(self.sn) != n:
+            self.msg.set(f"Please enter your full {n}-digit student number.", RED)
+            return
+        name = " ".join(self.name.split()).title()
+        student = db.get_student(self.sn)
+        if student:
+            if db.normalize_student_name(name) != db.normalize_student_name(student.get("name")):
+                self.msg.set("This number is already registered under another name. Go BACK to check your name.", RED)
+                return
+            if not db.student_is_complete(student):
+                self.msg.set("This student record is incomplete. Please ask an administrator for help.", RED)
+                return
+            if not db.get_faceprint(self.sn):
+                self.msg.set("No approved face profile is on this account. Please ask an administrator for help.", RED)
+                return
+            self.app.session.update(student_number=self.sn, student=student)
+            self.app.show(EquipmentScreen)
+            return
+        pending = db.get_pending_registration(self.sn)
+        if pending:
+            if db.normalize_student_name(name) != db.normalize_student_name(pending.get("name")):
+                self.msg.set("This number already has a registration request under another name. Go BACK to check your name.", RED)
+                return
+            self.app.show(RegistrationPendingScreen, student_number=self.sn, name=name)
+            return
+        self.app.show(ProfileScreen, student_number=self.sn, name=name)
 
 
-class RegisterScreen(Screen):
-    def __init__(self, parent, app, student_number, existing=None):
+class ProfileScreen(Screen):
+    """Only for new / incomplete students: department and year level."""
+
+    def __init__(self, parent, app, student_number, name, initial_department="", initial_year=""):
         super().__init__(parent, app)
-        existing = existing or {}
-        self.sn = student_number
-        self.header("Quick Registration", f"Student number: {student_number}  -  fill in your details, then continue")
+        st = self.stage
+        self.sn, self.name = student_number, name
+        self.dept, self.year = initial_department, initial_year
+        self.other_department = ""
+        st.card(95, 149, 1346, 747)
+        st.header()
+        st.title("STUDENT REGISTRATION", 240, "person")
+        ui.Label(st, 145, 304, f"{name}   |   {student_number}", size=21, weight=700)
+        self.dept_title = ui.Label(st, 145, 342, "DEPARTMENT", size=15, weight=700)
+        self.dept_btns, self.year_btns = {}, {}
+        w, h, gap = 374, 56, 14
+        rows = 0
+        for i, opt in enumerate(config.DEPARTMENTS):
+            r, c = divmod(i, 3)
+            rows = r + 1
+            x0, y0 = 145 + c * (w + gap), 358 + r * (h + gap)
+            self.dept_btns[opt] = ui.Button(st, x0, y0, x0 + w, y0 + h, opt, "sel" if opt == self.dept else "white",
+                                            lambda o=opt: self.pick("dept", o), size=17, tags=("dept-options",))
+        self.other_label = ui.Label(st, 145, 344, "OTHER DEPARTMENT NAME:", size=15, weight=700)
+        self.other_field = ui.Field(st, 145, 358, 1030, 414, "Type the department name",
+                                    self.open_other_keyboard, size=21)
+        self.change_dept_btn = ui.Button(st, 1050, 358, 1295, 414, "CHANGE", "white", self.change_department, size=17)
+        self.other_label.hide(True)
+        self.dept_title.hide(False)
+        st.c.itemconfigure(self.other_field.item, state="hidden")
+        self.other_field.label.hide(True)
+        self.change_dept_btn.show(False)
+        y_year = 358 + rows * (h + gap) + 12
+        self.year_label = ui.Label(st, 145, y_year, "YEAR LEVEL", size=15, weight=700, tags=("year-select",))
+        yw = (1150 - 3 * gap) / 4
+        for i, opt in enumerate(config.YEAR_LEVELS[:4]):
+            x0 = 145 + i * (yw + gap)
+            self.year_btns[opt] = ui.Button(st, x0, y_year + 16, x0 + yw, y_year + 16 + h, opt,
+                                            "sel" if opt == self.year else "white",
+                                            lambda o=opt: self.pick("year", o), size=17, tags=("year-select",))
+        self.msg = ui.Label(st, 720, 640, "", size=18, weight=600, h="center")
+        ui.Button(st, 145, 665, 306, 729, "BACK", "red", self.back)
+        self.next_btn = ui.Button(st, 1043, 665, 1295, 729, "NEXT", "gold", self.save)
+        self.done_btn = ui.Button(st, 1043, 665, 1295, 729, "DONE", "gold", self.close_other_keyboard)
+        self.done_btn.show(False)
+        self.other_kb = ui.qwerty(st, 145, 438, 1295, 646, self.other_key, self.other_back, self.other_clear,
+                                  tags=("other-kb",))
+        st.set_state("other-kb", False)
 
-        self.name_var = tk.StringVar(value=(existing.get("name") or "").upper())
-        tk.Label(self, text="Full name", font=F(14), bg=BG, fg=MUTED).pack(anchor="w", padx=S(60))
-        tk.Label(self, textvariable=self.name_var, font=F(22, "bold"), bg=CARD, fg=ACCENT, anchor="w",
-                 padx=S(14), pady=S(6)).pack(fill="x", padx=S(60), pady=(0, S(6)))
+    def pick(self, which, opt):
+        if which == "dept":
+            self.dept = opt
+            if opt == "Other":
+                self.stage.set_state("dept-options", False)
+                self.dept_title.hide(True)
+                self.other_label.hide(False)
+                self.stage.c.itemconfigure(self.other_field.item, state="normal")
+                self.other_field.label.hide(False)
+                self.change_dept_btn.show(True)
+                self.other_field.set(self.other_department)
+            else:
+                self.show_department_options()
+        else:
+            self.year = opt
+        btns = self.dept_btns if which == "dept" else self.year_btns
+        for o, b in btns.items():
+            b.set_kind("sel" if (o == self.dept if which == "dept" else o == self.year) else "white")
 
-        mid = tk.Frame(self, bg=BG)
-        mid.pack(fill="x", padx=S(60))
-        mid.columnconfigure(0, weight=3)
-        mid.columnconfigure(1, weight=2)
-        left = tk.Frame(mid, bg=BG)
-        left.grid(row=0, column=0, sticky="nsew", padx=(0, S(10)))
-        tk.Label(left, text="Department", font=F(14), bg=BG, fg=MUTED).pack(anchor="w")
-        self.dept = ChoiceGroup(left, config.DEPARTMENTS, columns=3, initial=existing.get("department", ""))
-        self.dept.pack(fill="x")
-        right = tk.Frame(mid, bg=BG)
-        right.grid(row=0, column=1, sticky="nsew")
-        tk.Label(right, text="Year level", font=F(14), bg=BG, fg=MUTED).pack(anchor="w")
-        self.year = ChoiceGroup(right, config.YEAR_LEVELS, columns=2, initial=existing.get("year_level", ""))
-        self.year.pack(fill="x")
+    def show_department_options(self, clear_selection=False):
+        if clear_selection:
+            self.dept = ""
+            for button in self.dept_btns.values():
+                button.set_kind("white")
+        self.dept_title.hide(False)
+        self.other_label.hide(True)
+        self.stage.c.itemconfigure(self.other_field.item, state="hidden")
+        self.other_field.label.hide(True)
+        self.change_dept_btn.show(False)
+        self.stage.set_state("dept-options", True)
 
-        OnScreenKeyboard(self, self.name_var).pack(fill="x", padx=S(60), pady=S(8))
-        self.msg = tk.Label(self, text="", font=F(14, "bold"), bg=BG, fg=RED)
-        self.msg.pack()
-        row = tk.Frame(self, bg=BG)
-        row.pack(pady=S(4))
-        make_button(row, "CANCEL", app.go_home, size=18, padx=40).pack(side="left", padx=S(10))
-        make_button(row, "SAVE & CONTINUE", self.save, bg=GREEN, fg="#052e16", size=18, padx=40
-                    ).pack(side="left", padx=S(10))
+    def change_department(self):
+        self.close_other_keyboard()
+        self.show_department_options(clear_selection=True)
+
+    def open_other_keyboard(self):
+        self.other_field.focus(True)
+        self.stage.set_state("other-kb", True)
+        self.stage.set_state("year-select", False)
+        self.msg.hide(True)
+        self.next_btn.show(False)
+        self.done_btn.show(True)
+
+    def close_other_keyboard(self):
+        self.other_field.focus(False)
+        self.stage.set_state("other-kb", False)
+        self.stage.set_state("year-select", True)
+        self.msg.hide(False)
+        self.next_btn.show(True)
+        self.done_btn.show(False)
+
+    def other_key(self, key):
+        if len(self.other_department) < 70:
+            self.other_department += key
+            self.other_field.set(self.other_department)
+
+    def other_back(self):
+        self.other_department = self.other_department[:-1]
+        self.other_field.set(self.other_department)
+
+    def other_clear(self):
+        self.other_department = ""
+        self.other_field.set("")
+
+    def back(self):
+        self.app.show(StudentInfoScreen, prefill={"sn": self.sn, "name": self.name.upper()})
+
+    def back_from_enrollment(self):
+        self.app.show(ProfileScreen, student_number=self.sn, name=self.name,
+                      initial_department=self.dept, initial_year=self.year)
 
     def save(self):
-        name = " ".join(self.name_var.get().split()).title()
-        if len(name) < 3:
-            self.msg.config(text="Please enter your full name.")
-        elif not self.dept.value:
-            self.msg.config(text="Please choose your department.")
-        elif not self.year.value:
-            self.msg.config(text="Please choose your year level.")
-        else:
-            db.save_student(self.sn, name, self.dept.value, self.year.value)
-            self.app.session["student"] = db.get_student(self.sn)
-            self.app.show(SelectItemsScreen)
+        if not self.dept or not self.year:
+            self.msg.set("Please select a department and year level before continuing.", RED)
+            return
+        department = " ".join(self.other_department.split()) if self.dept == "Other" else self.dept
+        if self.dept == "Other" and not department:
+            self.msg.set("Please type your department name.", RED)
+            self.open_other_keyboard()
+            return
+        enrollment = {"student_number": self.sn, "name": self.name,
+                      "department": department, "year_level": self.year}
+        self.app.show(PhotoScreen, enrollment=enrollment, return_to_registration=self.back_from_enrollment)
 
 
-class SelectItemsScreen(Screen):
+class RegistrationPendingScreen(Screen):
+    """A new account cannot borrow until an administrator approves it."""
+
+    def __init__(self, parent, app, student_number, name):
+        super().__init__(parent, app)
+        st = self.stage
+        st.card(95, 149, 1346, 747)
+        st.header()
+        st.title("WAITING FOR APPROVAL", 240, "wait")
+        ui.Label(st, 720, 342, "Your registration request was sent to an administrator.", size=24, weight=600,
+                 h="center", max_w=1050)
+        ui.Label(st, 720, 394, f"{name}  |  {student_number}", size=21, weight=700, h="center")
+        ui.Label(st, 720, 462, "You can borrow after an administrator checks your school ID, enrollment photo, and account.",
+                 size=18, h="center", max_w=1050)
+        ui.Button(st, 520, 590, 920, 660, "RETURN TO HOME", "gold", app.go_home)
+
+
+class EquipmentScreen(Screen):
+    COLS_X = [146, 311, 475, 639, 804]
+    ROWS_Y = [317, 470]
+    TW, TH = 128, 122
+
     def __init__(self, parent, app):
         super().__init__(parent, app)
-        student = app.session["student"]
-        first = (student["name"].split() or [""])[0].title()
-        self.header(f"Hi, {first}!", "Choose the item(s) you want to borrow. You can borrow more than one.")
-        self.avail = {a["item_name"]: a for a in db.availability()}
+        st = self.stage
+        st.card(95, 149, 1346, 729)
+        st.header()
+        st.title("CHOOSE YOUR EQUIPMENT", 240, "grid")
+        self.items = {a["item_name"]: a for a in db.availability()[:10]}
         old = app.session.get("cart", {})
-        self.cart = {k: min(v, self.avail[k]["available"]) for k, v in old.items() if k in self.avail}
+        self.cart = {k: min(v, self.items[k]["available"]) for k, v in old.items() if k in self.items}
         self.cart = {k: v for k, v in self.cart.items() if v > 0}
+        names = list(self.items)
+        self.focus_name = next((n for n in names if self.items[n]["available"] > 0), names[0] if names else None)
 
-        grid = tk.Frame(self, bg=BG)
-        grid.pack(expand=True, fill="both", padx=S(40), pady=S(6))
-        cols = 3
-        for c in range(cols):
-            grid.columnconfigure(c, weight=1, uniform="t")
-        self.qty_labels = {}
-        for i, (name, a) in enumerate(self.avail.items()):
-            r, c = divmod(i, cols)
-            grid.rowconfigure(r, weight=1)
-            tile = tk.Frame(grid, bg=CARD)
-            tile.grid(row=r, column=c, sticky="nsew", padx=S(8), pady=S(8))
-            tk.Label(tile, text=name, font=F(24, "bold"), bg=CARD, fg=TEXT).pack(pady=(S(14), 0))
-            tk.Label(tile, text=f"Available: {a['available']} of {a['total']}", font=F(14), bg=CARD,
-                     fg=GREEN if a["available"] else RED).pack()
-            ctl = tk.Frame(tile, bg=CARD)
-            ctl.pack(pady=S(10))
-            enabled = "normal" if a["available"] else "disabled"
-            make_button(ctl, "−", lambda n=name: self.change(n, -1), size=22, padx=22, pady=4, state=enabled
-                        ).pack(side="left", padx=S(8))
-            lbl = tk.Label(ctl, text="0", font=F(28, "bold"), bg=CARD, fg=ACCENT, width=2)
-            lbl.pack(side="left")
-            self.qty_labels[name] = lbl
-            make_button(ctl, "+", lambda n=name: self.change(n, +1), size=22, padx=22, pady=4, state=enabled
-                        ).pack(side="left", padx=S(8))
+        self.tiles = {}
+        for i, name in enumerate(names):
+            r, c = divmod(i, 5)
+            x0, y0 = self.COLS_X[c], self.ROWS_Y[r]
+            self.tiles[name] = ui.Button(st, x0, y0, x0 + self.TW, y0 + self.TH, "", "white",
+                                         lambda n=name: self.tap_tile(n), render=self._renderer(name))
 
-        self.summary = tk.Label(self, text="", font=F(16, "bold"), bg=BG, fg=TEXT, wraplength=S(1000))
-        self.summary.pack(pady=S(4))
-        self.msg = tk.Label(self, text="", font=F(14, "bold"), bg=BG, fg=RED)
-        self.msg.pack()
-        row = tk.Frame(self, bg=BG)
-        row.pack(pady=S(10))
-        make_button(row, "BACK", app.go_home, size=20, padx=40).pack(side="left", padx=S(10))
-        make_button(row, "CONTINUE", self.go_next, bg=GREEN, fg="#052e16", size=20, padx=60).pack(side="left", padx=S(10))
+        # gold preview panel on the right
+        st.gold(979, 216, 1309, 598)
+        self.p_item = st.c.create_image(st.X(1144), st.Y(335), anchor="center")
+        self.p_ref = None
+        self.p_name = ui.Label(st, 1144, 452, "", kind="anton", size=34, h="center")
+        self.p_avail = ui.Label(st, 1144, 487, "", size=17, weight=600, h="center")
+        self.minus = ui.Button(st, 1004, 518, 1064, 578, "-", "white", lambda: self.change(-1), size=36, r=14)
+        self.plus = ui.Button(st, 1224, 518, 1284, 578, "+", "white", lambda: self.change(+1), size=34, r=14)
+        self.p_qty = ui.Label(st, 1144, 549, "0", kind="anton", size=42, h="center")
+
+        self.summary = ui.Label(st, 545, 609, "", size=18, weight=700, h="center", max_w=800)
+        ui.Button(st, 145, 623, 306, 687, "BACK", "red", self.back)
+        ui.Button(st, 1114, 623, 1295, 687, "NEXT", "gold", self.next)
         self.refresh()
 
-    def change(self, name, delta):
-        cur = self.cart.get(name, 0)
-        new = max(0, min(self.avail[name]["available"], cur + delta))
-        if new:
-            self.cart[name] = new
-        else:
-            self.cart.pop(name, None)
-        self.refresh()
+    # ---- tile look ----
+    def _renderer(self, name):
+        def render(state, w, h):
+            st = self.stage
+            a = self.items[name]
+            out = a["available"] == 0
+            qty = self.cart.get(name, 0)
+            fill = (236, 230, 214) if out else (255, 255, 255) if state != "pressed" else (232, 226, 214)
+            outline = RED if name == self.focus_name else ui.BLACK
+            base = ui.rrect(w, h, st.S(18), fill, outline, st.S(6)).copy()
+            icon_px = int(h * .60)
+            base.alpha_composite(ui.equipment_icon(name, icon_px, out), ((w - icon_px) // 2, int(h * .10)))
+            cap = "OUT" if out else name
+            t, pad, ct, bl = ui.text_image(cap, "roboto", st.S(14), RED if out else MAROON, 700, 0.0, "center", w - 8)
+            base.alpha_composite(t, ((w - t.width) // 2, int(h * .83 - (ct + bl) / 2)))
+            if qty:
+                d = st.S(36)
+                badge = ui.disc(d, MAROON, None, False)
+                tq, p2, c2, b2 = ui.text_image(str(qty), "anton", st.S(22), WHITE)
+                badge = badge.copy()
+                badge.alpha_composite(tq, ((d - tq.width) // 2, int(d / 2 - (c2 + b2) / 2)))
+                base.alpha_composite(badge, (w - d - st.S(6), st.S(6)))
+            return base
+        return render
 
     def refresh(self):
-        for n, lbl in self.qty_labels.items():
-            lbl.config(text=str(self.cart.get(n, 0)))
+        for b in self.tiles.values():
+            b.refresh()
+        st = self.stage
+        n = self.focus_name
+        if n:
+            a = self.items[n]
+            ic = ui.equipment_icon(n, st.S(170), a["available"] == 0)
+            self.p_ref = ImageTk.PhotoImage(ic)
+            st.c.itemconfigure(self.p_item, image=self.p_ref)
+            self.p_name.set(n.upper())
+            self.p_avail.set("Out of stock" if a["available"] == 0 else f"Available: {a['available']} of {a['total']}")
+            q = self.cart.get(n, 0)
+            self.p_qty.set(str(q))
+            self.minus.set_enabled(q > 0)
+            self.plus.set_enabled(q < a["available"])
         if self.cart:
-            self.summary.config(text="Selected: " + ", ".join(f"{q} x {n}" for n, q in self.cart.items()))
+            self.summary.set("Selected: " + items_text(self.cart), MAROON)
         else:
-            self.summary.config(text="No item selected yet")
+            self.summary.set("Tap an item to select it", MAROON)
 
-    def go_next(self):
+    def tap_tile(self, name):
+        self.focus_name = name
+        if self.items[name]["available"] > 0 and not self.cart.get(name):
+            self.cart[name] = 1
+        self.refresh()
+
+    def change(self, delta):
+        n = self.focus_name
+        if not n:
+            return
+        new = max(0, min(self.items[n]["available"], self.cart.get(n, 0) + delta))
+        if new:
+            self.cart[n] = new
+        else:
+            self.cart.pop(n, None)
+        self.refresh()
+
+    def back(self):
+        s = self.app.session.get("student") or {}
+        self.app.show(StudentInfoScreen, prefill={"sn": self.app.session.get("student_number", ""),
+                                                  "name": (s.get("name") or "").upper()})
+
+    def next(self):
         if not self.cart:
-            self.msg.config(text="Please select at least one item.")
+            self.summary.set("Please select at least one item.", RED)
             return
         self.app.session["cart"] = dict(self.cart)
-        if config.SKIP_CAMERA_FOR_TESTING:
-            self.app.finish_borrow("")
-        else:
-            self.app.show(CameraScreen)
+        self.app.show(ConfirmScreen)
 
 
-def _make_cascade():
-    return cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
-
-
-_cascade = None
-
-
-def detect_faces(frame):
-    global _cascade
-    if _cascade is None:
-        _cascade = _make_cascade()
-    gray = cv2.equalizeHist(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY))
-    return list(_cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5, minSize=(80, 80)))
-
-
-class CameraScreen(Screen):
+class ConfirmScreen(Screen):
     def __init__(self, parent, app):
         super().__init__(parent, app)
-        self.header("Face Capture",
-                    f"Tap CAPTURE, then look at the camera. You get {config.CAPTURE_COUNTDOWN} seconds to pose.")
-        self.preview = tk.Label(self, bg="black")
-        self.preview.pack(pady=S(6))
-        self.status = tk.Label(self, text="Starting camera...", font=F(18, "bold"), bg=BG, fg=MUTED)
-        self.status.pack(pady=S(4))
-        row = tk.Frame(self, bg=BG)
-        row.pack(pady=S(8))
-        self.back_btn = make_button(row, "BACK", self.go_back, size=20, padx=40)
-        self.back_btn.pack(side="left", padx=S(10))
-        self.cap_btn = make_button(row, "CAPTURE", self.start_countdown, bg=GREEN, fg="#052e16", size=20,
-                                   padx=60, state="disabled")
-        self.cap_btn.pack(side="left", padx=S(10))
+        st = self.stage
+        s, cart = app.session["student"], app.session["cart"]
+        st.card(102, 165, 1339, 639)
+        st.header()
+        st.title("CONFIRM YOUR BORROWING", 240, "clipboard")
+        total = sum(cart.values())
+        rows = [("FULL NAME:", s["name"]), ("STUDENT NUMBER:", s["student_number"]),
+                ("EQUIPMENT:", f"{total} item{'s' if total != 1 else ''}")]
+        for i, (lab, val) in enumerate(rows):
+            y = 331 + i * 32
+            t, pad, ct, bl = ui.text_image(lab, "roboto", st.S(18), MAROON, 700)
+            ui.Label(st, 145, y, lab, size=18, weight=700)
+            ui.Label(st, 145 + (t.width - 2 * pad) / st.f + 14, y, val, size=18, weight=500)
+        st.rect(145, 439, 1295, 500, r=14, fill=WHITE)
+        text = items_text(cart)
+        ui.Label(st, 720, 470, text, size=22 if len(text) < 70 else 17, weight=700, h="center", max_w=1100)
+        ui.Button(st, 145, 537, 306, 601, "BACK", "red", lambda: app.show(EquipmentScreen))
+        ui.Button(st, 1043, 537, 1295, 601, "CONFIRM", "gold", self.go)
 
-        self.cap = None
-        self.faces = []
-        self.last_check = 0
-        self.counting = False
-        self.remaining = 0
-        self.open_camera()
+    def go(self):
+        # Face comparison is a required authorization step. The camera test flag must
+        # never bypass identity verification for a borrow.
+        self.app.show(PhotoScreen)
+
+
+class PhotoScreen(Screen):
+    def __init__(self, parent, app, enrollment=None, return_to_registration=None):
+        super().__init__(parent, app)
+        self.enrollment = enrollment
+        self.return_to_registration = return_to_registration
+        st = self.stage
+        st.card(95, 149, 1346, 729)
+        st.header()
+        st.title("FACE ENROLLMENT" if enrollment else "FACE VERIFICATION", 240, "camera")
+        # privacy notice box
+        st.rect(146, 317, 789, 402, r=22, fill=WHITE, outline=ui.BLACK, ow=6)
+        ui.Label(st, 177, 340, PRIVACY_TITLE, kind="opensans", size=15, weight=700)
+        notice = ("Your enrollment photo and face template will be sent to an administrator for review. "
+                  "You cannot borrow until approved.") if enrollment else (
+                  "The camera compares your face with the approved enrollment photo. Your capture is stored "
+                  "with the borrowing transaction.")
+        ui.Label(st, 177, 355, notice, kind="opensans", size=15, weight=400, v="top", max_w=590)
+        # consent check box
+        self.consent = False
+        self.box = ui.Button(st, 146, 439, 196, 484, "", "white", self.toggle, render=self._box_look)
+        consent_text = ("I consent to face enrollment and administrator review." if enrollment else
+                        "I consent to a face match and transaction photo.")
+        c_lab = ui.Label(st, 208, 442, consent_text, kind="opensans", size=15, weight=400, v="top", max_w=520)
+        st.c.tag_bind(c_lab.item, "<ButtonRelease-1>", lambda e: st.tap(self.toggle))
+        self.status = ui.Label(st, 146, 540, "Please tick the box to allow the photo.", size=18, weight=700, v="top",
+                               max_w=700)
+        self.preview = ui.Preview(st, 891, 178, 1310, 596)
+        self.back_b = ui.Button(st, 145, 623, 306, 687, "BACK", "red", self.go_back)
+        self.cap_b = ui.Button(st, 1114, 623, 1295, 687, "CAPTURE", "gold", self.start_countdown, enabled=False)
+
+        self.cap, self.faces, self.last_check = None, [], 0.0
+        self.counting, self.remaining, self.cam_ok = False, 0, False
+        self.later(60, self.open_camera)
+
+    def _box_look(self, state, w, h):
+        st = self.stage
+        base = ui.rrect(w, h, st.S(12), WHITE, ui.BLACK, st.S(6)).copy()
+        if self.consent:
+            g = ui.glyph("check", int(h * .8), MAROON)
+            base.alpha_composite(g, ((w - g.width) // 2, (h - g.height) // 2))
+        return base
+
+    def toggle(self):
+        self.consent = not self.consent
+        self.box.refresh()
+        self._update_button()
+        if not self.counting:
+            if not self.cam_ok:
+                return
+            self.status.set("Ready - tap CAPTURE." if self.consent else "Please tick the box to allow the photo.", MAROON)
+
+    def _update_button(self):
+        self.cap_b.set_enabled(self.consent and self.cam_ok and not self.counting)
 
     def open_camera(self):
-        self.status.config(text="Starting camera...", fg=MUTED)
+        err = face_detection_error()
+        if err:
+            print("[CAMERA]", err)
+            self.status.set("Face detection is not working. Please call the administrator.", RED)
+            self.preview.message("Face detection unavailable")
+            return
+        self.preview.message("Starting camera...")
         self.update_idletasks()
         cap, info = camera.find_camera()
         if cap is None:
-            self.status.config(text=info, fg=RED)
+            self.status.set(info, RED)
+            self.preview.message("Camera not found")
             return
-        self.cap = cap
-        self.cam_info = info
-        self.cap_btn.config(state="normal")
+        self.cap, self.cam_ok = cap, True
+        print("[CAMERA]", info)
+        self._update_button()
         self.loop()
 
     def loop(self):
@@ -370,38 +608,36 @@ class CameraScreen(Screen):
             return
         ok, frame = self.cap.read()
         if ok:
-            display = cv2.flip(frame, 1)
-            h, w = display.shape[:2]
             if time.time() - self.last_check > 0.4:
                 self.last_check = time.time()
                 self.faces = detect_faces(frame)
-                if not self.counting:
+                if not self.counting and self.consent:
                     if self.faces:
-                        self.status.config(text="Person detected - ready", fg=GREEN)
+                        self.status.set("Person detected - ready. Tap CAPTURE.", GREEN)
                     else:
-                        self.status.config(text="No person detected", fg=RED)
+                        self.status.set("No person detected. Please face the camera.", RED)
+            disp = cv2.flip(frame, 1)
+            h, w = disp.shape[:2]
             for (x, y, fw, fh) in self.faces:
-                x2 = w - x - fw      # mirror the box to match the flipped preview
-                cv2.rectangle(display, (x2, y), (x2 + fw, y + fh), (0, 200, 0), 3)
+                x2 = w - x - fw                                   # mirror the box to match the flipped picture
+                cv2.rectangle(disp, (x2, y), (x2 + fw, y + fh), (0, 200, 0), 3)
+            img = Image.fromarray(cv2.cvtColor(disp, cv2.COLOR_BGR2RGB))
             if self.counting:
-                cv2.putText(display, str(self.remaining), (w // 2 - 40, h // 2 + 50),
-                            cv2.FONT_HERSHEY_SIMPLEX, 4, (255, 255, 255), 10)
-            pw = S(640)
-            ph = int(pw * h / w)
-            img = Image.fromarray(cv2.cvtColor(display, cv2.COLOR_BGR2RGB)).resize((pw, ph))
-            photo = ImageTk.PhotoImage(img)
-            self.preview.configure(image=photo)
-            self.preview.image = photo
-        self.later(30, self.loop)
+                d = ImageDraw.Draw(img)
+                d.text((img.width / 2, img.height / 2), str(self.remaining), font=ui.font("anton", img.height * .5),
+                       fill=WHITE, anchor="mm", stroke_width=6, stroke_fill=MAROON)
+            self.preview.show(img)
+        self.later(33, self.loop)
 
     def start_countdown(self):
-        if self.counting or self.cap is None:
+        if self.counting or self.cap is None or not self.consent:
             return
-        self.counting = True
-        self.remaining = config.CAPTURE_COUNTDOWN
-        self.cap_btn.config(state="disabled")
-        self.back_btn.config(state="disabled")
-        self.status.config(text="Get ready...", fg=ACCENT)
+        subject = (self.enrollment or {}).get("student_number") or self.app.session.get("student_number")
+        db.audit("PHOTO_CONSENT", "kiosk", "students", subject, "consent box ticked")
+        self.counting, self.remaining = True, config.CAPTURE_COUNTDOWN
+        self.cap_b.set_enabled(False)
+        self.back_b.set_enabled(False)
+        self.status.set("Get ready... look at the camera. The kiosk will check the enrolled face.", MAROON)
         self.later(1000, self.tick)
 
     def tick(self):
@@ -423,14 +659,76 @@ class CameraScreen(Screen):
             time.sleep(0.1)
         if frame is None or not faces:
             self.counting = False
-            self.cap_btn.config(state="normal")
-            self.back_btn.config(state="normal")
-            self.status.config(text="No person detected - nothing was captured. Please try again.", fg=RED)
+            self.back_b.set_enabled(True)
+            self._update_button()
+            self.status.set("No person detected - nothing was captured. Please try again.", RED)
             return
-        fname = f"{self.app.session['student_number']}_{datetime.now():%Y%m%d_%H%M%S}.jpg"
-        cv2.imwrite(os.path.join(config.CAPTURE_DIR, fname), frame)
+        try:
+            face_vector = biometric.embedding(frame)
+        except biometric.FaceError as e:
+            self.counting = False
+            self.back_b.set_enabled(True)
+            self._update_button()
+            self.status.set(str(e), RED)
+            return
+
+        if self.enrollment:
+            student_number = self.enrollment["student_number"]
+            fname = f"enrollment_{student_number}_{datetime.now():%Y%m%d_%H%M%S}.jpg"
+            os.makedirs(config.CAPTURE_DIR, exist_ok=True)
+            if not cv2.imwrite(os.path.join(config.CAPTURE_DIR, fname), frame):
+                self.status.set("The photo could not be saved. Please call the administrator.", RED)
+                self.counting = False
+                self.back_b.set_enabled(True)
+                self._update_button()
+                return
+            try:
+                d = self.enrollment
+                db.submit_registration(d["student_number"], d["name"], d["department"], d["year_level"],
+                                       fname, biometric.encode(face_vector))
+            except db.DataError as e:
+                try:
+                    os.remove(os.path.join(config.CAPTURE_DIR, fname))
+                except OSError:
+                    pass
+                self.status.set(str(e), RED)
+                self.counting = False
+                self.back_b.set_enabled(True)
+                self._update_button()
+                return
+            self.release()
+            self.app.show(RegistrationPendingScreen, student_number=student_number, name=d["name"])
+            return
+
+        student_number = self.app.session["student_number"]
+        faceprint = db.get_faceprint(student_number)
+        if not faceprint:
+            self.counting = False
+            self.back_b.set_enabled(True)
+            self._update_button()
+            self.status.set("No approved face enrollment exists. Please contact the administrator.", RED)
+            return
+        matched, score = biometric.matches(faceprint["face_embedding"], face_vector)
+        if not matched:
+            db.audit("FACE_MISMATCH", "kiosk", "students", student_number,
+                     f"similarity={score:.3f}")
+            self.counting = False
+            self.back_b.set_enabled(True)
+            self._update_button()
+            self.status.set("Face did not match the approved student record. Ask staff for help.", RED)
+            return
+
+        fname = f"{student_number}_{datetime.now():%Y%m%d_%H%M%S}.jpg"
+        os.makedirs(config.CAPTURE_DIR, exist_ok=True)
+        if not cv2.imwrite(os.path.join(config.CAPTURE_DIR, fname), frame):
+            self.status.set("The photo could not be saved. Please call the administrator.", RED)
+            self.counting = False
+            self.back_b.set_enabled(True)
+            self._update_button()
+            return
+        db.audit("FACE_MATCH_OK", "kiosk", "students", student_number, f"similarity={score:.3f}")
         self.release()
-        self.app.finish_borrow(fname)
+        self.app.finish_borrow(fname, face_verified=True)
 
     def release(self):
         if self.cap is not None:
@@ -438,120 +736,189 @@ class CameraScreen(Screen):
             self.cap = None
 
     def go_back(self):
-        self.app.show(SelectItemsScreen)
+        if self.enrollment and self.return_to_registration:
+            self.return_to_registration()
+        else:
+            self.app.show(ConfirmScreen)
 
     def on_leave(self):
         super().on_leave()
         self.release()
 
 
-class OtpDisplayScreen(Screen):
+class OtpScreen(Screen):
+    """One OTP per borrowed item, all on ONE screen (like the original kiosk). OK = the borrower recorded them."""
+
     def __init__(self, parent, app, txns):
         super().__init__(parent, app)
+        st = self.stage
         self.txns = txns
-        self.header("Your OTP codes", "Record each code. You need the matching OTP to return that item.")
-        grid = tk.Frame(self, bg=BG)
-        grid.pack(expand=True, fill="both", padx=S(50), pady=S(6))
-        cols = 1 if len(txns) <= 4 else 2
-        for c in range(cols):
-            grid.columnconfigure(c, weight=1, uniform="o")
-        for i, t in enumerate(txns):
-            r, c = divmod(i, cols)
-            grid.rowconfigure(r, weight=1)
-            card = tk.Frame(grid, bg=CARD)
-            card.grid(row=r, column=c, sticky="nsew", padx=S(8), pady=S(6))
-            otp = t["otp"][:3] + " " + t["otp"][3:]
-            tk.Label(card, text=otp, font=("Consolas", S(40), "bold"), bg=CARD, fg=ACCENT
-                     ).pack(side="left", padx=S(24), pady=S(10))
-            tk.Label(card, text=f"{t['item_name']}\nCompartment {t['compartment_no']}",
-                     font=F(20, "bold"), bg=CARD, fg=TEXT, justify="left").pack(side="left", padx=S(10))
-        make_button(self, "OK - I RECORDED MY OTP", self.confirm, bg=GREEN, fg="#052e16", size=22, padx=60, pady=14
-                    ).pack(pady=S(16))
+        n = len(txns)
+        st.card(95, 149, 1345, 747)
+        st.header()
+        st.title("YOUR PERSONAL ITEM OTP" if n == 1 else "YOUR PERSONAL ITEM OTPs", 240, "key")
+        if n == 1:                                           # exactly the design: one big code
+            t = txns[0]
+            st.rect(337, 302, 1114, 517, r=22, fill=WHITE)
+            ui.Label(st, 725.5, 412, t["otp"], kind="anton", size=113, shear=0.2, h="center")
+            st.rect(337, 547, 1114, 600, r=18, fill=WHITE)
+            ui.Label(st, 725.5, 574, f"{t['item_name']} - Compartment {t['compartment_no']}", size=22, weight=700,
+                     h="center", max_w=760)
+        else:                                                # several items: one card each
+            cols = 1 if n <= 3 else 2
+            rows = -(-n // cols)
+            gap, x0, y0, x1, y1 = 12, 145, 292, 1295, 628
+            cw, ch = (x1 - x0 - (cols - 1) * gap) / cols, (y1 - y0 - (rows - 1) * gap) / rows
+            for i, t in enumerate(txns):
+                r, c = divmod(i, cols)
+                cx, cy = x0 + c * (cw + gap), y0 + r * (ch + gap)
+                st.rect(cx, cy, cx + cw, cy + ch, r=18, fill=WHITE)
+                ui.Label(st, cx + cw * .27, cy + ch / 2 + 2, t["otp"], kind="anton", size=min(ch * .62, 64),
+                         shear=0.2, h="center")
+                ui.Label(st, cx + cw * .55, cy + ch / 2, f"{t['item_name']}\nCompartment {t['compartment_no']}",
+                         size=min(ch * .24, 24), weight=700, h="left", max_w=cw * .42)
+        self.ok_b = ui.Button(st, 895, 645, 1295, 709, "OK - I RECORDED MY OTP", "gold", self.confirm, size=19)
 
     def confirm(self):
         lines = []
-        for t in self.txns:
+        for t in self.txns:                          # OK pressed = the borrower has recorded every OTP
             try:
                 hardware.open_compartment(t["item_name"], t["compartment_no"])
                 hardware.set_sim_present(t["item_name"], t["compartment_no"], False)
             except Exception as e:
                 print("[HW] error:", e)
             lines.append(f"{t['item_name']} - Compartment {t['compartment_no']}")
-        self.app.show(MessageScreen, title="Compartments opening",
-                      body="Please take your item(s):\n\n" + "\n".join(lines) + "\n\nThank you!",
-                      color=GREEN, seconds=8)
+        pairs = ["   |   ".join(lines[i:i + 2]) for i in range(0, len(lines), 2)]
+        self.app.show(MessageScreen, title="YOU'RE GAME-READY!",
+                      body="Please take your item(s):\n" + "\n".join(pairs), color=GREEN, seconds=12,
+                      button="RETURN HOME")
 
 
 class MessageScreen(Screen):
-    def __init__(self, parent, app, title, body, color=GREEN, seconds=6, next_cls=None):
+    def __init__(self, parent, app, title, body, color=GREEN, seconds=6, next_cls=None, button="OK"):
         super().__init__(parent, app)
+        st = self.stage
         self.next_cls = next_cls or HomeScreen
-        tk.Label(self, text=title, font=F(36, "bold"), bg=BG, fg=color).pack(pady=(S(80), S(20)))
-        tk.Label(self, text=body, font=F(22), bg=BG, fg=TEXT, justify="center", wraplength=S(1000)).pack()
-        make_button(self, "DONE", self.finish, size=22, padx=60).pack(pady=S(40))
+        st.card(95, 149, 1345, 747)
+        st.header()
+        st.status_disc(726, 272, 100, color, "check" if color == GREEN else "bang")
+        ui.Label(st, 726, 392, title, kind="anton", size=64, shear=0.2, h="center", max_w=1100)
+        lines = body.count("\n") + 1
+        bottom = min(592, 448 + 40 + 27 * lines) if lines > 2 else 565
+        st.rect(271, 448, 1156, bottom, r=20, fill=WHITE)
+        ui.Label(st, 713.5, (448 + bottom) / 2, body, size=22 if lines <= 2 else 18, weight=600, h="center", max_w=840)
+        ui.Button(st, 600, 604, 852, 683, button, "gold", self.finish)
         self.later(seconds * 1000, self.finish)
 
     def finish(self):
         self.app.show(self.next_cls)
 
 
+# ---------------------------------------------------------------- return
 class ReturnOtpScreen(Screen):
     def __init__(self, parent, app):
         super().__init__(parent, app)
-        self.header("Return an item", "Enter the 6-digit OTP you received when you borrowed")
-        self.pad = NumPad(self, 6)
-        self.pad.pack(pady=S(6))
-        self.msg = tk.Label(self, text="", font=F(16, "bold"), bg=BG, fg=RED)
-        self.msg.pack(pady=S(6))
-        row = tk.Frame(self, bg=BG)
-        row.pack(pady=S(8))
-        make_button(row, "BACK", app.go_home, size=20, padx=40).pack(side="left", padx=S(10))
-        make_button(row, "ENTER", self.submit, bg=GREEN, fg="#052e16", size=20, padx=60).pack(side="left", padx=S(10))
+        st = self.stage
+        st.card(95, 149, 1345, 767)
+        st.header()
+        st.title("RETURN YOUR EQUIPMENT", 216, "keypad")
+        st.rect(479, 257, 973, 320, r=16, fill=WHITE, outline=ui.BLACK, ow=6)
+        self.value = ""
+        self.slots = [ui.Label(st, 726 + (i - 2.5) * 40, 289, "0", kind="anton", size=40, color=PH_GRAY, h="center")
+                      for i in range(6)]
+        ui.numpad_small(st, 726, 329, 64, 56, 8, self.key, self.back, self.clear)
+        st.rect(479, 582, 973, 645, r=16, fill=WHITE)
+        self.msg = ui.Label(st, 726, 613, "Enter the 6-digit OTP you received", size=17, weight=600, h="center",
+                            max_w=450)
+        ui.Button(st, 145, 665, 306, 729, "BACK", "red", app.go_home)
+        ui.Button(st, 1117, 665, 1299, 729, "ENTER", "gold", self.submit)
+
+    def _draw(self):
+        for i, lab in enumerate(self.slots):
+            if i < len(self.value):
+                lab.set(self.value[i], MAROON)
+            else:
+                lab.set("0", PH_GRAY)
+
+    def key(self, k):
+        if k.isdigit() and len(self.value) < 6:
+            self.value += k
+            self._draw()
+
+    def back(self):
+        self.value = self.value[:-1]
+        self._draw()
+
+    def clear(self):
+        self.value = ""
+        self._draw()
 
     def submit(self):
-        if len(self.pad.value) != 6:
-            self.msg.config(text="Please enter all 6 digits.")
+        remaining, _ = db.otp_throttle()
+        if remaining > 0:
+            self.msg.set(f"Too many wrong attempts. Try again in {remaining} seconds.", RED)
             return
-        txn = db.find_active_by_otp(self.pad.value)
+        if len(self.value) != 6:
+            self.msg.set("Please enter all 6 digits.", RED)
+            return
+        txn = db.find_active_by_otp(self.value)
         if not txn:
-            self.msg.config(text="Invalid OTP, or it was already used.")
-            self.pad.press("CLR")
+            db.audit("OTP_FAIL", "kiosk")                    # the guess itself is never stored
+            remaining, fails = db.otp_throttle()
+            if remaining > 0:
+                self.msg.set(f"Too many wrong attempts. Locked for {remaining} seconds.", RED)
+            else:
+                left = max(0, config.OTP_MAX_FAILS - fails)
+                self.msg.set(f"Invalid OTP, or it was already used. {left} tries left.", RED)
+            self.clear()
             return
-        self.app.show(ReturnProcessScreen, txn=txn)
+        db.audit("OTP_OK", "kiosk", "transactions", txn["id"])
+        self.app.show(ReturnStatusScreen, txn=txn)
 
 
-class ReturnProcessScreen(Screen):
+class ReturnStatusScreen(Screen):
     def __init__(self, parent, app, txn):
         super().__init__(parent, app)
+        st = self.stage
         self.txn = txn
-        item, no = txn["item_name"], txn["compartment_no"]
-        self.header(f"{item} - Compartment {no}", f"Borrowed by {txn.get('name') or txn['student_number']} "
-                                                  f"on {txn['borrowed_at']}")
-        self.status = tk.Label(self, text="", font=F(24, "bold"), bg=BG, fg=ACCENT, wraplength=S(1000))
-        self.status.pack(pady=S(40))
-        self.sim_btn = None
+        st.card(95, 149, 1345, 747)
+        st.header()
+        st.title("RETURN STATUS", 240, "status")
+        self.disc_item = st.status_disc(726, 335, 100, ui.AMBER, "wait")
+        self.disc_ref = None
+        self.heading = ui.Label(st, 726, 447, "PLACE ITEM INSIDE", kind="anton", size=70, h="center", max_w=1150)
+        st.rect(158, 547, 1295, 600, r=18, fill=WHITE)
+        self.msg = ui.Label(st, 726, 574, "", size=21, weight=600, h="center", max_w=1100)
+        self.cancel_b = ui.Button(st, 139, 645, 300, 709, "CANCEL", "red", app.go_home)
+        self.retry_b = ui.Button(st, 1114, 645, 1295, 709, "TRY AGAIN", "gold", self.retry)
+        self.done_b = ui.Button(st, 1114, 645, 1295, 709, "DONE", "gold", app.go_home)
+        self.retry_b.show(False)
+        self.done_b.show(False)
+        self.sim_b = None
         if config.SIMULATE_HARDWARE:
-            self.sim_btn = make_button(self, "[SIMULATION]  Item placed inside the compartment", self.sim_place,
-                                       bg="#7c3aed", size=16, padx=30)
-            self.sim_btn.pack(pady=S(10))
-        row = tk.Frame(self, bg=BG)
-        row.pack(pady=S(20))
-        make_button(row, "CANCEL", app.go_home, size=18, padx=40).pack(side="left", padx=S(10))
-        self.retry_btn = make_button(row, "TRY AGAIN", self.retry, bg=GREEN, fg="#052e16", size=18, padx=40)
-
-        hardware.set_sim_present(item, no, False)   # item is currently out
+            self.sim_b = ui.Button(st, 335, 645, 1085, 709, "SIMULATION:  ITEM PLACED INSIDE", "white",
+                                   self.sim_place, size=17)
+        item, no = txn["item_name"], txn["compartment_no"]
+        hardware.set_sim_present(item, no, False)            # the item is currently out
         try:
             hardware.open_compartment(item, no)
         except Exception as e:
             print("[HW] error:", e)
-        self.seen = 0
         self.start_wait()
 
+    def set_disc(self, color, glyph_name):
+        st = self.stage
+        self.disc_ref = ImageTk.PhotoImage(ui.disc(st.S(100), color, glyph_name))
+        st.c.itemconfigure(self.disc_item, image=self.disc_ref)
+
     def start_wait(self):
-        self.deadline = time.time() + config.RETURN_TIMEOUT_SECONDS
-        self.seen = 0
-        self.retry_btn.pack_forget()
-        self.status.config(text="Compartment is open.\nPlace the item inside and close the door.", fg=ACCENT)
+        t = self.txn
+        self.deadline, self.seen = time.time() + config.RETURN_TIMEOUT_SECONDS, 0
+        self.retry_b.show(False)
+        self.set_disc(ui.AMBER, "wait")
+        self.heading.set("PLACE ITEM INSIDE", MAROON)
+        who = t.get("name") or t["student_number"]
+        self.msg.set(f"{t['item_name']} - Compartment {t['compartment_no']} is open  |  borrowed by {who}", MAROON)
         self.later(400, self.poll)
 
     def sim_place(self):
@@ -565,15 +932,27 @@ class ReturnProcessScreen(Screen):
             print("[HW] sensor error:", e)
             present = False
         self.seen = self.seen + 1 if present else 0
-        if self.seen >= 2:   # present on 2 consecutive checks = stable
+        if self.seen >= 2:                                    # present on 2 checks in a row = stable
             returned_at = db.complete_return(t["id"])
-            self.app.show(MessageScreen, title="Item returned!",
-                          body=f"{t['item_name']} - Compartment {t['compartment_no']}\nReturned at {returned_at}\n\nThank you!",
-                          color=GREEN, seconds=6)
+            if not returned_at:
+                self.set_disc(RED, "bang")
+                self.heading.set("ALREADY RETURNED", RED)
+                self.msg.set("This item was already marked as returned.", MAROON)
+            else:
+                self.set_disc(GREEN, "check")
+                self.heading.set("ITEM RECEIVED", MAROON)
+                self.msg.set(f"{t['item_name']} - Compartment {t['compartment_no']}  |  returned {returned_at}",
+                             MAROON)
+            self.cancel_b.show(False)
+            if self.sim_b:
+                self.sim_b.show(False)
+            self.done_b.show(True)
+            self.later(9000, self.app.go_home)
         elif time.time() > self.deadline:
-            self.status.config(text="Item not detected in the compartment.\nPlease place it inside, then try again.",
-                               fg=RED)
-            self.retry_btn.pack(side="left", padx=S(10))
+            self.set_disc(RED, "bang")
+            self.heading.set("ITEM NOT DETECTED", RED)
+            self.msg.set("Place the item inside the compartment, close the door, then try again.", MAROON)
+            self.retry_b.show(True)
         else:
             self.later(400, self.poll)
 
@@ -586,27 +965,26 @@ class ReturnProcessScreen(Screen):
 # ======================================================================
 class KioskApp(tk.Tk):
     def __init__(self):
-        global SCALE
         super().__init__()
-        self.title("Sports Equipment Locker")
-        self.configure(bg=BG)
-        SCALE = max(0.6, min(self.winfo_screenwidth() / 1280, self.winfo_screenheight() / 800))
+        self.title("ALAB Sports Equipment Self-Service")
+        self.configure(bg="white")
+        self.W, self.H = self.winfo_screenwidth(), self.winfo_screenheight()
         self.attributes("-fullscreen", True)
         self.bind_all("<Control-q>", self.quit_app)
         self.bind_all("<Control-Q>", self.quit_app)
         self.protocol("WM_DELETE_WINDOW", self.quit_app)
-        self.container = tk.Frame(self, bg=BG)
+        self.container = tk.Frame(self, bg="white")
         self.container.pack(fill="both", expand=True)
         self.current = None
         self.session = {}
         self.show(HomeScreen)
 
     def show(self, screen_cls, **kwargs):
-        if self.current is not None:
-            self.current.on_leave()
-            self.current.destroy()
+        old = self.current
         self.current = screen_cls(self.container, self, **kwargs)
-        self.current.pack(fill="both", expand=True)
+        if old is not None:
+            old.on_leave()
+            old.destroy()
 
     def go_home(self):
         self.session = {}
@@ -614,20 +992,26 @@ class KioskApp(tk.Tk):
 
     def start_borrow(self):
         self.session = {"cart": {}}
-        self.show(StudentNumberScreen)
+        self.show(StudentInfoScreen)
 
     def start_return(self):
         self.session = {}
         self.show(ReturnOtpScreen)
 
-    def finish_borrow(self, photo):
+    def finish_borrow(self, photo, face_verified=False):
         try:
-            txns = db.create_borrow(self.session["student_number"], self.session["cart"], photo)
-        except ValueError as e:
-            self.show(MessageScreen, title="Sorry", body=str(e) + "\nPlease choose again.",
-                      color=RED, seconds=4, next_cls=SelectItemsScreen)
+            txns = db.create_borrow(self.session["student_number"], self.session["cart"], photo,
+                                    face_verified=face_verified)
+        except db.DataError as e:
+            self.show(MessageScreen, title="SORRY", body=str(e) + "\nPlease choose again.", color=RED, seconds=5,
+                      next_cls=EquipmentScreen)
             return
-        self.show(OtpDisplayScreen, txns=txns)
+        except sqlite3.Error as e:
+            print("[DB] error while borrowing:", e)
+            self.show(MessageScreen, title="SORRY", body="Database problem.\nPlease call the administrator.",
+                      color=RED, seconds=8)
+            return
+        self.show(OtpScreen, txns=txns)
 
     def quit_app(self, event=None):
         if self.current is not None:
@@ -635,6 +1019,25 @@ class KioskApp(tk.Tk):
         self.destroy()
 
 
+def _fatal_db_dialog(err):
+    from tkinter import messagebox
+    root = tk.Tk()
+    root.withdraw()
+    messagebox.showerror("Locker database problem", str(err)[:1500])
+    root.destroy()
+
+
 if __name__ == "__main__":
-    db.init_db()
+    try:
+        db.init_db()                      # create / migrate / verify the database
+    except (db.DatabaseError, sqlite3.Error) as e:
+        print("[DB] startup failed:", e)
+        _fatal_db_dialog(e)
+        sys.exit(1)
+    try:
+        path = db.auto_backup_if_due()
+        if path:
+            print("[DB] automatic backup:", path)
+    except Exception as e:                # a failed backup must never stop the kiosk
+        print("[DB] automatic backup skipped:", e)
     KioskApp().mainloop()

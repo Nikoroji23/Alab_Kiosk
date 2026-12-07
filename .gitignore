@@ -5,3 +5,5 @@ kiosk.db
 kiosk.db-wal
 kiosk.db-shm
 captures/
+backups/
+config_local.py
